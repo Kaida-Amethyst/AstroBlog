@@ -1,0 +1,108 @@
+---
+title: 活跃分析（Liveness Analysis）
+published: 2026-12-28
+draft: false
+description: 从直叙指令流到分支与循环，逐步理解变量“何时仍需要留在寄存器里”。
+image: https://blogimgs-1309485105.cos.ap-nanjing.myqcloud.com/Cover/AI/liveanalysis_pic.jpeg
+tags: [Compiler]
+category: 技术原理
+---
+
+import LivenessStraightDemo from '../../components/compiler/LivenessStraightDemo.svelte'
+import LivenessDagDemo from '../../components/compiler/LivenessDagDemo.svelte'
+import LivenessLoopDemo from '../../components/compiler/LivenessLoopDemo.svelte'
+
+## 什么是活跃分析
+
+在程序分析中，只看眼前的一条指令（例如 `x = a + b`），它自身提供的信息其实是不完整的：我们只知道它此刻读取了 `a` 和 `b`、写入了 `x`，却无法知道这些值在**未来**还会不会被再次读取。
+
+但许多后续的编译决策恰恰依赖这种关于“未来”的信息——比如做寄存器分配时，一个变量占着的槽位什么时候可以腾出来复用；做死代码消除时，这条指令算出的结果是否根本没人再读、可以直接删掉；以及跨函数调用时，哪些值才值得提前保存。**活跃分析（Liveness Analysis）** 做的事情，就是把每个变量在每个程序位置上“还有没有未来”显式地计算出来。
+
+## 活跃分析的定义
+
+所谓“活跃（live）”，是指在程序某个位置上，一个变量里保存的值**在后续执行路径中还会被读取**。如果不会再被读取，就称它在此处已经“死亡”。它刻画的正是每个变量在程序里的生命周期边界。
+
+## 活跃分析的计算方式
+
+因为关心的是“后续会不会被用到”，所以活跃分析是 **从下往上（后向）** 计算的。对任意一条指令，都满足：
+
+$$
+\text{live\_in} = (\text{live\_out} - \text{def}) \cup \text{use}
+$$
+
+- `def`：这条指令定义（写入）的变量集合；
+- `use`：这条指令使用（读取）的变量集合；
+- `live_out`：执行完这条指令后仍活跃的变量集合；
+- `live_in`：执行这条指令前活跃的变量集合。
+
+用一条指令来看会更直观：假设执行完 `d = a * 2` 后，仍活跃的变量是 `live_out = { b, c, d }`。这条指令的 `def = { d }`、`use = { a }`，意思是 `d` 的值是在这里新写出来的（在此之前并不需要保留），而 `a` 的值必须在此之前就已经准备好。因此先去掉 `d`、再加入 `a`，就得到执行它之前的活跃集合：
+
+```plaintext
+// live_in  = ({ b, c, d } - { d }) ∪ { a } = { a, b, c }
+d = a * 2
+// live_out = { b, c, d }
+```
+
+## 1. 直叙指令流（无分支、无循环）
+
+把上面的单条规则放进一整段没有分支、也没有循环的指令流里，只需要从最后一行开始，一步步往前推即可。程序走到 `ret g` 之后不再读取任何变量，所以底部的起点是 `Empty`。
+
+往下点开时，可以顺便留意 `d = a * 2` 那一步——`a` 在这里被用完后就彻底退出了活跃集，它的生命周期到此结束；而 `d` 刚好从这里进入活跃集。
+
+<LivenessStraightDemo client:load />
+
+## 2. 带分支的控制流（DAG，无循环）
+
+当程序出现 `if/else` 分支时，基本块内部依然按 `live_in = (live_out - def) ∪ use` 从下往上算；唯一新增的规则在**基本块出口**：
+
+$$
+\text{live\_out}(B) = \bigcup_{S \in \text{succ}(B)} \text{live\_in}(S)
+$$
+
+只要没有循环（DAG），按逆拓扑序 `B3 → B2 → B1 → B0` 扫一遍就能算完。留意两个容易忽略的现象：`a` 在 `B2` 里没被使用却依然活跃；`b` 与 `c` 虽然同现于 `c = b + 2`，却从未同时活跃。
+
+<LivenessDagDemo client:load />
+
+扫描过程要点回顾：
+
+- **扫描 B3**：`ret d` → `{ d }`；`d = c + a` → `live_in(B3) = { a, c }`。
+- **扫描 B2**：`live_out(B2) = live_in(B3) = { a, c }`；`c = b + 2` → `live_in(B2) = { a, b }`。
+- **扫描 B1**：`live_out(B1) = live_in(B3) = { a, c }`；`c = a + 1` → `live_in(B1) = { a }`。
+- **扫描 B0**：出口取两个后继入口的并集 `live_out(B0) = { a } ∪ { a, b } = { a, b }`；向上依次算出 `if` 前 `{ cond, a, b }`、`cond` 前 `{ a, b }`、`b` 前 `{ a }`、`a` 前 `Empty`。
+
+:::note
+**关键观察**：变量 `a` 虽然在 `B2` 中从未被直接引用，却跨越了整个 `B2` 保持活跃；而 `b` 与 `c` 虽然同现于 `c = b + 2`，但它们的活跃区间没有任何重叠。
+:::
+
+## 3. 带循环的控制流（不动点迭代）
+
+一旦控制流出现**循环（回边）**，一次逆序扫描就不够了——基本块出口的 `live_out` 可能反过来依赖于它自己的 `live_in`。需要不断重复应用规则，直到所有集合不再变化（达到**不动点**）。
+
+下面这个 3 块累加循环正好需要**两轮迭代**。初始时所有基本块的 `live_in` / `live_out` 都为空集 `Empty`，注意看第 2 轮里回边如何把 `i` 和 `n` 带回 `if cond goto B1 else goto B2`，修正第 1 轮遗漏的活跃变量：
+
+<LivenessLoopDemo client:load />
+
+### 第 1 轮（B2 → B1 → B0）
+
+- `B2`：`live_out(B2) = Empty` → `live_in(B2) = { sum }`。
+- `B1`：此时回边带回来的 `live_in(B1)` 还是空的，所以 `live_out(B1) = {} ∪ { sum } = { sum }`；向上依次算出 `if` 前 `{ sum, cond }`、`cond` 前 `{ sum, i, n }`、`i` 前 `{ sum, i, n }`、`live_in(B1) = { sum, i, n }`（发生变化，需要进入第 2 轮重算）。
+- `B0`：`live_out(B0) = { sum, i, n }` → 向上依次算出 `{ sum, i }`、`{ sum }`、`Empty`。
+
+### 第 2 轮（重算 B1，达到不动点）
+
+- 回边 `B1 → B1` 将 `live_in(B1) = { sum, i, n }` 带回出口，`live_out(B1)` 更新为 `{ sum, i, n } ∪ { sum } = { sum, i, n }`。
+- 重算 `if cond goto B1 else goto B2`：活跃集从 `{ sum, cond }` **更新为 `{ sum, cond, i, n }`**，补全了第 1 轮遗漏的 `i` 和 `n`。
+- 继续向上重算，`live_in(B1)` 仍为 `{ sum, i, n }`，不再变化，迭代结束。
+
+:::warning
+**为什么少迭代一轮会出 bug？** 在第 1 轮中，`if cond goto B1 else goto B2` 前只算出 `{ sum, cond }`，直接漏掉了仍然需要跨越回边使用的 `i` 和 `n`。无论下游是哪个分析或优化步骤，拿到的都会是一份错误的活跃集；只有第 2 轮收敛后，才完整反映出四个变量在此处同时活跃。
+:::
+
+## 这份信息可以用在哪里？
+
+活跃分析本身不绑定某一种算法，它只负责把“每个位置上哪些值还有未来”算清楚。拿到同一份结果后，许多后续步骤都能各取所需：
+
+- **死代码消除（Dead Code Elimination）**：如果一次赋值写入的变量在写完后立即不再活跃，说明这次计算的结果没人再读，可以直接删掉这条指令。
+- **寄存器分配（Register Allocation）**：生命周期不重叠的变量可以安全地共用同一个物理寄存器。详见另一篇笔记 [图着色寄存器分配](/posts/graph-coloring-register-allocation/)。
+- **跨函数调用保存**：在调用点前后，只需把此时仍然活跃的局部变量保存到栈上，已经“死亡”的值无需额外开销。
+- **未初始化变量检查**：如果某个局部变量在函数入口处竟然还是活跃的，说明存在一条路径在赋值前就读取了它，编译器可以据此给出静态警告。
